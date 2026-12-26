@@ -31,7 +31,9 @@ class AndroidKeyVault(
     override fun loadMasterSeed(): ByteArray? {
         if (!seedFile.exists()) return null
         val raw = seedFile.readBytes()
-        if (raw.size <= GCM_IV_LENGTH) return null
+        if (raw.size <= GCM_IV_LENGTH) {
+            error("Master seed file is corrupted or unreadable (length ${raw.size})")
+        }
         val iv = raw.copyOfRange(0, GCM_IV_LENGTH)
         val ciphertext = raw.copyOfRange(GCM_IV_LENGTH, raw.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)

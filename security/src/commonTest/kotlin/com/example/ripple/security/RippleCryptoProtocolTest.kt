@@ -341,4 +341,48 @@ class RippleCryptoProtocolTest {
             alice.crypto.encryptPacket(bob.peerId, "expired".encodeToByteArray())
         }
     }
+
+    @Test
+    fun corruptedMsg2AndMsg3DoNotDamageHandshakeState() {
+        val (_, alice, bob) = setupPair()
+        val msg1 = alice.crypto.initiateHandshake(bob.peerId)
+        val validMsg2 = assertIs<HandshakeResult.Outbound>(bob.crypto.processHandshake(alice.peerId, msg1)).payload
+
+        // Corrupt Msg 2 payload/tag while keeping valid MessageType and AttemptID
+        val corruptedMsg2 = validMsg2.copyOf().also {
+            it[it.lastIndex] = (it.last().toInt() xor 0xFF).toByte()
+        }
+        assertIs<HandshakeResult.Ignored>(alice.crypto.processHandshake(bob.peerId, corruptedMsg2))
+
+        // Valid Msg 2 must STILL succeed on the same attempt
+        val validMsg3 = assertIs<HandshakeResult.Outbound>(alice.crypto.processHandshake(bob.peerId, validMsg2)).payload
+
+        // Corrupt Msg 3 payload/tag while keeping valid MessageType and AttemptID
+        val corruptedMsg3 = validMsg3.copyOf().also {
+            it[it.lastIndex] = (it.last().toInt() xor 0xFF).toByte()
+        }
+        assertIs<HandshakeResult.Ignored>(bob.crypto.processHandshake(alice.peerId, corruptedMsg3))
+
+        // Valid Msg 3 must STILL succeed on Bob
+        val bobReady = assertIs<HandshakeResult.SessionReady>(bob.crypto.processHandshake(alice.peerId, validMsg3))
+        assertIs<HandshakeResult.SessionReady>(
+            alice.crypto.processHandshake(bob.peerId, assertNotNull(bobReady.replyPayload))
+        )
+    }
+
+    @Test
+    fun invalidPersistedCertificateIsNotLoadedOnRestart() {
+        val backend = TestBackendSigner()
+        val alice = TestNode("alice", backend).apply { enroll() }
+        val bob = TestNode("bob", backend).apply { enroll() }
+
+        // Advance clock past 30-day cert expiry + 300s skew, then restart Alice
+        alice.epochSec += IdentityCertificate.DEFAULT_LIFETIME_SECONDS + 400L
+        alice.restartNode()
+
+        // Alice's persisted cert is expired, so she must NOT be able to initiate handshakes
+        assertFailsWith<IllegalStateException> {
+            alice.crypto.initiateHandshake(bob.peerId)
+        }
+    }
 }

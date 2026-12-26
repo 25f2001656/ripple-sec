@@ -30,13 +30,13 @@ class RippleCryptoImpl internal constructor(
 
     private val stateLock = SecurityLock()
     private val localKeys: IdentityKeyPair = loadOrCreateIdentityKeys()
-    private var localCertificateBytes: ByteArray? = keyVault.loadCertificate()?.also { bytes ->
+    private var localCertificateBytes: ByteArray? = keyVault.loadCertificate()?.takeIf { bytes ->
         runCatching {
             val cert = IdentityCertificate.decode(bytes)
             cert.verify(primitives, backendKeyRing, epochSecondsProvider())
             require(cert.ed25519Pub.contentEquals(localKeys.ed25519Pub))
             require(cert.x25519Pub.contentEquals(localKeys.x25519Pub))
-        }
+        }.isSuccess
     }
 
     private val activeSessions = mutableMapOf<PeerId, TransportSession>()
@@ -190,10 +190,11 @@ class RippleCryptoImpl internal constructor(
             it.pendingSession == null && it.attemptId.contentEquals(frame.attemptId)
         } ?: return HandshakeResult.Ignored
 
+        val candidate = attempt.handshake.copy()
         return try {
-            val peerCertBytes = attempt.handshake.readMessage2(frame.body)
-            val peerCert = verifyPeerCertificate(peerCertBytes, attempt.handshake.remoteStaticPublicKey(), peerId)
-            val (msg3Noise, split) = attempt.handshake.writeMessage3(localCertBytes)
+            val peerCertBytes = candidate.readMessage2(frame.body)
+            val peerCert = verifyPeerCertificate(peerCertBytes, candidate.remoteStaticPublicKey(), peerId)
+            val (msg3Noise, split) = candidate.writeMessage3(localCertBytes)
             val sessionId = deriveSessionId(split.handshakeHash)
             val now = monotonicMillisProvider()
 
@@ -213,6 +214,7 @@ class RippleCryptoImpl internal constructor(
                 msg3Noise,
             )
             attempt.handshake.destroy()
+            candidate.destroy()
             attempt.msg3Bytes = msg3Framed
             attempt.lastSentMillis = now
             attempt.pendingSession = pendingSession
@@ -224,6 +226,7 @@ class RippleCryptoImpl internal constructor(
             Zeroize.wipe(split.handshakeHash)
             HandshakeResult.Outbound(msg3Framed)
         } catch (_: Exception) {
+            candidate.destroy()
             HandshakeResult.Ignored
         }
     }
@@ -238,9 +241,10 @@ class RippleCryptoImpl internal constructor(
         val attempt = list.firstOrNull { it.attemptId.contentEquals(frame.attemptId) }
             ?: return HandshakeResult.Ignored
 
+        val candidate = attempt.handshake.copy()
         return try {
-            val (peerCertBytes, split) = attempt.handshake.readMessage3(frame.body)
-            val peerCert = verifyPeerCertificate(peerCertBytes, attempt.handshake.remoteStaticPublicKey(), peerId)
+            val (peerCertBytes, split) = candidate.readMessage3(frame.body)
+            val peerCert = verifyPeerCertificate(peerCertBytes, candidate.remoteStaticPublicKey(), peerId)
             val sessionId = deriveSessionId(split.handshakeHash)
             val now = monotonicMillisProvider()
 
@@ -267,6 +271,7 @@ class RippleCryptoImpl internal constructor(
             activeSessions.put(peerId, newSession)?.destroy()
             list.remove(attempt)
             attempt.destroy()
+            candidate.destroy()
             if (list.isEmpty()) pendingResponders.remove(peerId)
 
             val cacheList = ackCache.getOrPut(peerId) { mutableListOf() }
@@ -289,6 +294,7 @@ class RippleCryptoImpl internal constructor(
                 replyPayload = ackBytes,
             )
         } catch (_: Exception) {
+            candidate.destroy()
             HandshakeResult.Ignored
         }
     }

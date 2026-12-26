@@ -56,4 +56,23 @@ class DesktopKeyVaultTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun unreadableSeedIsNeverOverwritten() {
+        val dir = Files.createTempDirectory("ripple_vault_corrupt").toFile()
+        try {
+            val seedFile = java.io.File(dir, "master_seed.key")
+            val corruptedBytes = byteArrayOf(0x01, 0x02, 0x03) // truncated/corrupted
+            seedFile.writeBytes(corruptedBytes)
+
+            val vault = DesktopKeyVault(storageDir = dir, useDpapiWhenAvailable = false)
+            assertFailsWith<IllegalStateException> {
+                RippleCryptoImpl(keyVault = vault, backendKeyRing = BackendKeyRing.EMPTY)
+            }
+            // Corrupted file must still be untouched on disk
+            assertContentEquals(corruptedBytes, seedFile.readBytes())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

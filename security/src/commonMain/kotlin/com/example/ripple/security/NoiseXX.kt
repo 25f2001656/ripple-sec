@@ -180,6 +180,27 @@ internal class NoiseXXHandshake private constructor(
 
     fun remoteStaticPublicKey(): ByteArray? = remoteStaticPub?.copyOf()
 
+    fun copy(): NoiseXXHandshake {
+        val clone = NoiseXXHandshake(
+            primitives = primitives,
+            isInitiator = isInitiator,
+            localStaticPriv = localStaticPriv,
+            localStaticPub = localStaticPub,
+            prologue = ByteArray(0),
+            ephemeralKeyGenerator = ephemeralKeyGenerator,
+        )
+        clone.h = h.copyOf()
+        clone.ck = ck.copyOf()
+        clone.k = k?.copyOf()
+        clone.n = n
+        clone.localEphemeralPriv = localEphemeralPriv?.copyOf()
+        clone.localEphemeralPub = localEphemeralPub?.copyOf()
+        clone.remoteEphemeralPub = remoteEphemeralPub?.copyOf()
+        clone.remoteStaticPub = remoteStaticPub?.copyOf()
+        clone.step = step
+        return clone
+    }
+
     fun destroy() {
         destroyEphemerals()
         Zeroize.wipe(k, ck, h)

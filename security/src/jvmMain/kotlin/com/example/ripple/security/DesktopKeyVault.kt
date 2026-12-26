@@ -33,16 +33,18 @@ class DesktopKeyVault(
         }
         if (!fallbackSeedFile.exists()) return null
         val raw = fallbackSeedFile.readBytes()
-        if (raw.isEmpty()) return null
+        if (raw.isEmpty()) error("Master seed file is empty or unreadable")
         return when (raw[0]) {
             FORMAT_PLAINTEXT -> {
-                if (raw.size != 1 + 32) return null
+                if (raw.size != 1 + 32) error("Master seed file is corrupted (unexpected length ${raw.size})")
                 raw.copyOfRange(1, 33)
             }
             FORMAT_ARGON2_GCM -> {
                 val pass = passphrase ?: error("Passphrase required to unlock encrypted master seed")
                 // 1 (format) + 16 (salt) + 12 (iv) + 32 (seed) + 16 (tag) = 77
-                if (raw.size != 1 + SALT_LEN + IV_LEN + 32 + 16) return null
+                if (raw.size != 1 + SALT_LEN + IV_LEN + 32 + 16) {
+                    error("Encrypted master seed file is corrupted (unexpected length ${raw.size})")
+                }
                 val salt = raw.copyOfRange(1, 1 + SALT_LEN)
                 val iv = raw.copyOfRange(1 + SALT_LEN, 1 + SALT_LEN + IV_LEN)
                 val ct = raw.copyOfRange(1 + SALT_LEN + IV_LEN, raw.size)
@@ -54,7 +56,7 @@ class DesktopKeyVault(
                     Zeroize.wipe(key)
                 }
             }
-            else -> null
+            else -> error("Master seed file has unknown format byte: ${raw[0]}")
         }
     }
 
