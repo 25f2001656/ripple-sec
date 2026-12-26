@@ -91,7 +91,7 @@ Ripple encrypts messages **end-to-end (E2E)** between the origin and destination
 ### Implementation
 - Frame all crypto payloads with a 1-byte `MessageType` (`0x01` = Handshake Msg 1, `0x02` = Handshake Msg 2, `0x03` = Handshake Msg 3, `0x04` = Handshake Msg 3 Ack, `0x10` = Encrypted Data).
 - Encrypt outgoing UTF-8 text bytes *before* handing them to the Mesh layer using `ChaCha20-Poly1305` (256-bit key, 96-bit nonce, 128-bit Poly1305 tag).
-- Encode the 64-bit monotonic counter in **little-endian** byte order (matching Noise's `ChaChaPoly` nonce format). Transmit only the 8-byte counter on the wire and reconstruct the 96-bit nonce locally as `[4-byte zero prefix | 8-byte little-endian counter]`:
+- Encode the 64-bit monotonic counter in **little-endian** byte order (matching Noise's `ChaChaPoly` nonce f ormat). Transmit only the 8-byte counter on the wire and reconstruct the 96-bit nonce locally as `[4-byte zero prefix | 8-byte little-endian counter]`:
   - `[MessageType (1 byte) | SessionID (8 bytes) | Counter (8 bytes, LE) | Ciphertext (N bytes) | Poly1305 Tag (16 bytes)]`
   - Crypto overhead is **24 bytes** (`Counter` + `Tag`), plus **9 bytes** framing header (`MessageType` + `SessionID`).
 - Because the default BLE ATT payload is 20 bytes, the Mesh layer handles BLE MTU negotiation and packet fragmentation/reassembly around this framed payload.
