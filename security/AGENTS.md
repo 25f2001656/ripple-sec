@@ -48,6 +48,7 @@ Ripple encrypts messages **end-to-end (E2E)** between the origin and destination
 ### Implementation
 - **Android:** Generate a non-exportable `AES-256-GCM` wrapping key in Android Keystore, explicitly requesting StrongBox with automatic fallback to TEE/software Keystore depending on device support. Encrypt the 256-bit master seed with this wrapping key and store ciphertext + IV in app-private storage.
 - **KMP Desktop (AI/Web Search Node):** Store the master seed in the OS keyring/keystore (macOS Keychain, Windows DPAPI/Credential Manager, Linux Secret Service). If no OS keyring is available in a headless CLI environment, fall back to a local key file restricted to `0600` file permissions (unencrypted on disk unless the user supplies a passphrase, in which case encrypt with `AES-256-GCM` using an `Argon2id`-derived key).
+  - *Current status:* Windows DPAPI (`Crypt32Util`) and the `0600` file / `Argon2id` + `AES-256-GCM` fallback are implemented in `DesktopKeyVault`. Native **macOS Keychain** and **Linux Secret Service** keyring backends are not yet implemented (those platforms currently use the `0600` / `Argon2id` + `AES-256-GCM` file fallback).
 - Keep active session keys in volatile RAM only (never persisted to disk) and overwrite key `ByteArray`s with zeros on session teardown (best-effort on JVM/Android).
 
 ---

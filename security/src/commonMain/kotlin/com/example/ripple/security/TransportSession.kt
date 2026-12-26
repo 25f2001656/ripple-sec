@@ -13,6 +13,8 @@ internal class TransportSession(
     initialTxCounter: Long,
     markCounterZeroSeenInRx: Boolean,
 ) {
+    private val lock = SecurityLock()
+    private var destroyed = false
     private var txCounter: Long = initialTxCounter
     private var totalMessages: Long = if (markCounterZeroSeenInRx) 1L else 0L
     private val rxWindow = ReplayWindow().apply {
@@ -21,21 +23,22 @@ internal class TransportSession(
         }
     }
 
-    fun currentTxCounter(): Long = txCounter
+    fun currentTxCounter(): Long = lock.withLock { txCounter }
 
     fun encrypt(
         primitives: CryptoPrimitives,
         localPeerId: PeerId,
         plaintext: ByteArray,
         nowMillis: Long,
-    ): ByteArray {
+    ): ByteArray = lock.withLock {
+        check(!destroyed) { "Session for $peerId has been destroyed" }
         checkRekeyLimit(nowMillis)
         val counter = txCounter++
         totalMessages++
         val nonce = NoiseXXHandshake.noiseNonce(counter)
         val aad = PacketFraming.dataAad(localPeerId, peerId, sessionId)
         val ciphertextWithTag = primitives.chacha20Poly1305Encrypt(txKey, nonce, aad, plaintext)
-        return PacketFraming.encodeData(sessionId, counter, ciphertextWithTag)
+        PacketFraming.encodeData(sessionId, counter, ciphertextWithTag)
     }
 
     fun decrypt(
@@ -43,21 +46,22 @@ internal class TransportSession(
         localPeerId: PeerId,
         frame: DataFrame,
         nowMillis: Long,
-    ): ByteArray? {
-        if (!frame.sessionId.contentEquals(sessionId)) return null
-        if (nowMillis - createdAtMillis >= ProtocolConstants.MAX_SESSION_LIFETIME_MS) return null
-        if (totalMessages >= ProtocolConstants.MAX_MESSAGES_PER_SESSION) return null
-        if (!rxWindow.canAccept(frame.counter)) return null
+    ): ByteArray? = lock.withLock {
+        if (destroyed) return@withLock null
+        if (!frame.sessionId.contentEquals(sessionId)) return@withLock null
+        if (nowMillis - createdAtMillis >= ProtocolConstants.MAX_SESSION_LIFETIME_MS) return@withLock null
+        if (totalMessages >= ProtocolConstants.MAX_MESSAGES_PER_SESSION) return@withLock null
+        if (!rxWindow.canAccept(frame.counter)) return@withLock null
 
         val nonce = NoiseXXHandshake.noiseNonce(frame.counter)
         val aad = PacketFraming.dataAad(peerId, localPeerId, sessionId)
         val plaintext = primitives.chacha20Poly1305Decrypt(rxKey, nonce, aad, frame.ciphertextWithTag)
-            ?: return null
+            ?: return@withLock null
 
         // Update sliding window ONLY after AEAD verification succeeds
         rxWindow.markSeen(frame.counter)
         totalMessages++
-        return plaintext
+        plaintext
     }
 
     private fun checkRekeyLimit(nowMillis: Long) {
@@ -75,13 +79,17 @@ internal class TransportSession(
         primitives: CryptoPrimitives,
         aad: ByteArray,
         tag: ByteArray,
-    ): Boolean {
+    ): Boolean = lock.withLock {
+        if (destroyed) return@withLock false
         val nonce = NoiseXXHandshake.noiseNonce(0L)
         val decrypted = primitives.chacha20Poly1305Decrypt(rxKey, nonce, aad, tag)
-        return decrypted != null && decrypted.isEmpty()
+        decrypted != null && decrypted.isEmpty()
     }
 
-    fun destroy() {
-        Zeroize.wipe(txKey, rxKey, sessionId)
+    fun destroy() = lock.withLock {
+        if (!destroyed) {
+            destroyed = true
+            Zeroize.wipe(txKey, rxKey, sessionId)
+        }
     }
 }

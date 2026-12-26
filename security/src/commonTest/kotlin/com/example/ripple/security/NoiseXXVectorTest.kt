@@ -64,11 +64,11 @@ class NoiseXXVectorTest {
         assertContentEquals(initSplit.responderToInitiatorKey, respSplit.responderToInitiatorKey)
 
         // Post-handshake transport messages (messages[3], messages[4], messages[5])
-        // Message 4: Initiator -> Responder (k1, nonce=0)
+        // Message 4 (messages[3]): Responder -> Initiator (k2, nonce=0)
         val tPayload4 = hexToBytes("4361726c204d656e676572")
         val expectedT4 = hexToBytes("96763ed773f8e47bb3712f0e29b3060ffc956ffc146cee53d5e1df")
         val t4 = primitives.chacha20Poly1305Encrypt(
-            initSplit.initiatorToResponderKey,
+            respSplit.responderToInitiatorKey,
             NoiseXXHandshake.noiseNonce(0L),
             ByteArray(0),
             tPayload4,
@@ -77,29 +77,29 @@ class NoiseXXVectorTest {
         assertContentEquals(
             tPayload4,
             primitives.chacha20Poly1305Decrypt(
-                respSplit.initiatorToResponderKey,
+                initSplit.responderToInitiatorKey,
                 NoiseXXHandshake.noiseNonce(0L),
                 ByteArray(0),
                 t4,
             ),
         )
 
-        // Message 5: Responder -> Initiator (k2, nonce=0)
+        // Message 5 (messages[4]): Initiator -> Responder (k1, nonce=0)
         val tPayload5 = hexToBytes("4a65616e2d426170746973746520536179")
         val expectedT5 = hexToBytes("3e40f15f6f3a46ae446b253bf8b1d9ffb6ed9b174d272328ff91a7e2e5c79c07f5")
         val t5 = primitives.chacha20Poly1305Encrypt(
-            respSplit.responderToInitiatorKey,
+            initSplit.initiatorToResponderKey,
             NoiseXXHandshake.noiseNonce(0L),
             ByteArray(0),
             tPayload5,
         )
         assertContentEquals(expectedT5, t5)
 
-        // Message 6: Initiator -> Responder (k1, nonce=1)
+        // Message 6 (messages[5]): Responder -> Initiator (k2, nonce=1)
         val tPayload6 = hexToBytes("457567656e2042f6686d20766f6e2042617765726b")
         val expectedT6 = hexToBytes("eb3f3515110702e047a6c9da4478b6ead94873c11c0f2d710ddb3f09fce024b3a58502ae3f")
         val t6 = primitives.chacha20Poly1305Encrypt(
-            initSplit.initiatorToResponderKey,
+            respSplit.responderToInitiatorKey,
             NoiseXXHandshake.noiseNonce(1L),
             ByteArray(0),
             tPayload6,

@@ -175,3 +175,17 @@ internal actual fun defaultCryptoPrimitives(): CryptoPrimitives = sharedPrimitiv
 internal actual fun currentEpochSeconds(): Long = System.currentTimeMillis() / 1000L
 
 internal actual fun currentMonotonicMillis(): Long = System.nanoTime() / 1_000_000L
+
+internal actual class SecurityLock {
+    @PublishedApi
+    internal val lock = java.util.concurrent.locks.ReentrantLock()
+
+    actual inline fun <T> withLock(block: () -> T): T {
+        lock.lock()
+        try {
+            return block()
+        } finally {
+            lock.unlock()
+        }
+    }
+}

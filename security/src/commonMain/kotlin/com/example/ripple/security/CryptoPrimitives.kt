@@ -70,6 +70,10 @@ internal expect fun currentEpochSeconds(): Long
 
 internal expect fun currentMonotonicMillis(): Long
 
+internal expect class SecurityLock() {
+    inline fun <T> withLock(block: () -> T): T
+}
+
 internal object Zeroize {
     fun wipe(vararg arrays: ByteArray?) {
         for (arr in arrays) {

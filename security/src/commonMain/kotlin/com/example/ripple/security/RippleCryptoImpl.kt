@@ -9,7 +9,7 @@ import com.example.ripple.shared.PublicKeyBundle
 import com.example.ripple.shared.RippleCrypto
 
 /**
- * Production implementation of [RippleCrypto].
+ * Thread-safe production implementation of [RippleCrypto].
  */
 class RippleCryptoImpl internal constructor(
     private val keyVault: KeyVault,
@@ -28,6 +28,7 @@ class RippleCryptoImpl internal constructor(
         primitives = defaultCryptoPrimitives(),
     )
 
+    private val stateLock = SecurityLock()
     private val localKeys: IdentityKeyPair = loadOrCreateIdentityKeys()
     private var localCertificateBytes: ByteArray? = keyVault.loadCertificate()?.also { bytes ->
         runCatching {
@@ -35,8 +36,6 @@ class RippleCryptoImpl internal constructor(
             cert.verify(primitives, backendKeyRing, epochSecondsProvider())
             require(cert.ed25519Pub.contentEquals(localKeys.ed25519Pub))
             require(cert.x25519Pub.contentEquals(localKeys.x25519Pub))
-        }.onFailure {
-            // Certificate expired or invalid; require re-enrollment when online.
         }
     }
 
@@ -78,12 +77,14 @@ class RippleCryptoImpl internal constructor(
             "Certificate X25519 public key does not match local identity"
         }
         val copy = certificateBytes.copyOf()
-        keyVault.saveCertificate(copy)
-        localCertificateBytes = copy
+        stateLock.withLock {
+            keyVault.saveCertificate(copy)
+            localCertificateBytes = copy
+        }
         return localKeys.peerId
     }
 
-    override fun initiateHandshake(peerId: PeerId): ByteArray {
+    override fun initiateHandshake(peerId: PeerId): ByteArray = stateLock.withLock {
         require(peerId != localKeys.peerId) { "Cannot initiate handshake with self" }
         checkNotNull(localCertificateBytes) { "Local identity must be enrolled before initiating handshake" }
 
@@ -110,29 +111,28 @@ class RippleCryptoImpl internal constructor(
                 lastSentMillis = now,
             )
         )
-        return framed
+        framed
     }
 
-    override fun processHandshake(peerId: PeerId, payload: ByteArray): HandshakeResult {
-        if (peerId == localKeys.peerId) return HandshakeResult.Ignored
-        val certBytes = localCertificateBytes ?: return HandshakeResult.Ignored
+    override fun processHandshake(peerId: PeerId, payload: ByteArray): HandshakeResult = stateLock.withLock {
+        if (peerId == localKeys.peerId) return@withLock HandshakeResult.Ignored
+        val certBytes = localCertificateBytes ?: return@withLock HandshakeResult.Ignored
 
-        val frame = PacketFraming.decodeHandshake(payload) ?: return HandshakeResult.Ignored
-        return when (frame.messageType) {
-            ProtocolConstants.MSG_HANDSHAKE_1 -> handleMsg1(peerId, frame, certBytes)
-            ProtocolConstants.MSG_HANDSHAKE_2 -> handleMsg2(peerId, frame, certBytes)
-            ProtocolConstants.MSG_HANDSHAKE_3 -> handleMsg3(peerId, frame)
-            ProtocolConstants.MSG_HANDSHAKE_3_ACK -> handleMsg3Ack(peerId, payload)
+        val frame = PacketFraming.decodeHandshake(payload) ?: return@withLock HandshakeResult.Ignored
+        when (frame.messageType) {
+            ProtocolConstants.MSG_HANDSHAKE_1 -> handleMsg1Locked(peerId, frame, certBytes)
+            ProtocolConstants.MSG_HANDSHAKE_2 -> handleMsg2Locked(peerId, frame, certBytes)
+            ProtocolConstants.MSG_HANDSHAKE_3 -> handleMsg3Locked(peerId, frame)
+            ProtocolConstants.MSG_HANDSHAKE_3_ACK -> handleMsg3AckLocked(peerId, payload)
             else -> HandshakeResult.Ignored
         }
     }
 
-    private fun handleMsg1(
+    private fun handleMsg1Locked(
         peerId: PeerId,
         frame: HandshakeFrame,
         localCertBytes: ByteArray,
     ): HandshakeResult {
-        // Glare check against any AWAITING_MSG_2 initiator attempt
         val initList = pendingInitiators[peerId]
         val awaitingMsg2 = initList?.filter { it.pendingSession == null }.orEmpty()
         if (awaitingMsg2.isNotEmpty()) {
@@ -180,7 +180,7 @@ class RippleCryptoImpl internal constructor(
         }
     }
 
-    private fun handleMsg2(
+    private fun handleMsg2Locked(
         peerId: PeerId,
         frame: HandshakeFrame,
         localCertBytes: ByteArray,
@@ -224,13 +224,11 @@ class RippleCryptoImpl internal constructor(
             Zeroize.wipe(split.handshakeHash)
             HandshakeResult.Outbound(msg3Framed)
         } catch (_: Exception) {
-            // Ignore invalid packets without tearing down the attempt until timeout
             HandshakeResult.Ignored
         }
     }
 
-    private fun handleMsg3(peerId: PeerId, frame: HandshakeFrame): HandshakeResult {
-        // Duplicate Message 3: return cached Ack with no state reset
+    private fun handleMsg3Locked(peerId: PeerId, frame: HandshakeFrame): HandshakeResult {
         val cached = ackCache[peerId]?.firstOrNull { it.attemptId.contentEquals(frame.attemptId) }
         if (cached != null) {
             return HandshakeResult.Outbound(cached.ackBytes)
@@ -246,7 +244,6 @@ class RippleCryptoImpl internal constructor(
             val sessionId = deriveSessionId(split.handshakeHash)
             val now = monotonicMillisProvider()
 
-            // Build Ack frame authenticated under k2 at counter 0
             val ackAad = PacketFraming.ackAad(localKeys.peerId, peerId, frame.attemptId, sessionId)
             val ackTag = primitives.chacha20Poly1305Encrypt(
                 key = split.responderToInitiatorKey,
@@ -256,7 +253,6 @@ class RippleCryptoImpl internal constructor(
             )
             val ackBytes = PacketFraming.encodeAck(frame.attemptId, sessionId, ackTag)
 
-            // Responder data starts at counter 1 (Ack used counter 0)
             val newSession = TransportSession(
                 peerId = peerId,
                 userId = peerCert.userId,
@@ -268,7 +264,6 @@ class RippleCryptoImpl internal constructor(
                 markCounterZeroSeenInRx = false,
             )
 
-            // Atomically replace any old active session
             activeSessions.put(peerId, newSession)?.destroy()
             list.remove(attempt)
             attempt.destroy()
@@ -294,12 +289,11 @@ class RippleCryptoImpl internal constructor(
                 replyPayload = ackBytes,
             )
         } catch (_: Exception) {
-            // Ignore invalid Msg 3 without tearing down attempt until timeout
             HandshakeResult.Ignored
         }
     }
 
-    private fun handleMsg3Ack(peerId: PeerId, rawPayload: ByteArray): HandshakeResult {
+    private fun handleMsg3AckLocked(peerId: PeerId, rawPayload: ByteArray): HandshakeResult {
         val ack = PacketFraming.decodeAck(rawPayload) ?: return HandshakeResult.Ignored
         if (ack.counter != 0L) return HandshakeResult.Ignored
 
@@ -313,29 +307,16 @@ class RippleCryptoImpl internal constructor(
         if (!ack.sessionId.contentEquals(pendingSession.sessionId)) return HandshakeResult.Ignored
 
         val aad = PacketFraming.ackAad(peerId, localKeys.peerId, ack.attemptId, ack.sessionId)
-        // Verify Ack under k2 (pendingSession.rxKey) at counter 0
-        // Note: rxKey is stored inside pendingSession; we verify via a helper on TransportSession or directly.
-        // We can expose a package-internal verifyAck on TransportSession or pass rxKey; let's check:
-        if (!verifyAckWithKey(attempt, aad, ack.tag)) {
+        if (!pendingSession.verifyAck(primitives, aad, ack.tag)) {
             return HandshakeResult.Ignored
         }
 
-        // Promote pending Initiator session to active and stop retries
         activeSessions.put(peerId, pendingSession)?.destroy()
         attempt.detachSession()
         list.remove(attempt)
         if (list.isEmpty()) pendingInitiators.remove(peerId)
 
         return ready
-    }
-
-    private fun verifyAckWithKey(
-        attempt: PendingInitiatorAttempt,
-        aad: ByteArray,
-        tag: ByteArray,
-    ): Boolean {
-        val session = attempt.pendingSession ?: return false
-        return session.verifyAck(primitives, aad, tag)
     }
 
     private fun verifyPeerCertificate(
@@ -363,8 +344,9 @@ class RippleCryptoImpl internal constructor(
         )
 
     override fun encryptPacket(peerId: PeerId, plaintext: ByteArray): ByteArray {
-        val session = activeSessions[peerId]
-            ?: throw IllegalStateException("No active session for $peerId")
+        val session = stateLock.withLock {
+            activeSessions[peerId]
+        } ?: throw IllegalStateException("No active session for $peerId")
         return session.encrypt(primitives, localKeys.peerId, plaintext, monotonicMillisProvider())
     }
 
@@ -373,42 +355,38 @@ class RippleCryptoImpl internal constructor(
             ?: throw IllegalArgumentException("Invalid encrypted packet framing")
         val now = monotonicMillisProvider()
 
-        // 1. Try active session
-        val active = activeSessions[peerId]
+        // 1. Try active session outside stateLock (session has its own lock)
+        val active = stateLock.withLock { activeSessions[peerId] }
         if (active != null && frame.sessionId.contentEquals(active.sessionId)) {
             val plaintext = active.decrypt(primitives, localKeys.peerId, frame, now)
                 ?: throw IllegalArgumentException("Packet authentication or replay check failed")
             return DecryptedPacket(plaintext = plaintext, promotedSession = null)
         }
 
-        // 2. Try pending Initiator session (valid new-session data arriving before Ack)
-        val initList = pendingInitiators[peerId]
-        if (initList != null) {
-            val matching = initList.firstOrNull { attempt ->
+        // 2. Try pending Initiator session under stateLock so promotion is atomic
+        return stateLock.withLock {
+            val initList = pendingInitiators[peerId]
+            val matching = initList?.firstOrNull { attempt ->
                 val ps = attempt.pendingSession
                 ps != null && frame.sessionId.contentEquals(ps.sessionId)
-            }
-            if (matching != null) {
-                val ps = matching.pendingSession!!
-                val plaintext = ps.decrypt(primitives, localKeys.peerId, frame, now)
-                    ?: throw IllegalArgumentException("Pending session packet authentication or replay check failed")
-                val ready = matching.pendingSessionReady!!
-                activeSessions.put(peerId, ps)?.destroy()
-                matching.detachSession()
-                initList.remove(matching)
-                if (initList.isEmpty()) pendingInitiators.remove(peerId)
-                return DecryptedPacket(plaintext = plaintext, promotedSession = ready)
-            }
-        }
+            } ?: throw IllegalArgumentException("No matching session for $peerId")
 
-        throw IllegalArgumentException("No matching session for $peerId")
+            val ps = matching.pendingSession!!
+            val plaintext = ps.decrypt(primitives, localKeys.peerId, frame, now)
+                ?: throw IllegalArgumentException("Pending session packet authentication or replay check failed")
+            val ready = matching.pendingSessionReady!!
+            activeSessions.put(peerId, ps)?.destroy()
+            matching.detachSession()
+            initList.remove(matching)
+            if (initList.isEmpty()) pendingInitiators.remove(peerId)
+            DecryptedPacket(plaintext = plaintext, promotedSession = ready)
+        }
     }
 
-    override fun tick(): List<PendingTransmission> {
+    override fun tick(): List<PendingTransmission> = stateLock.withLock {
         val now = monotonicMillisProvider()
         val toResend = mutableListOf<PendingTransmission>()
 
-        // Expire & retry pending initiators
         val initIter = pendingInitiators.iterator()
         while (initIter.hasNext()) {
             val (peerId, list) = initIter.next()
@@ -428,7 +406,6 @@ class RippleCryptoImpl internal constructor(
             if (list.isEmpty()) initIter.remove()
         }
 
-        // Expire pending responders
         val respIter = pendingResponders.iterator()
         while (respIter.hasNext()) {
             val (_, list) = respIter.next()
@@ -443,7 +420,6 @@ class RippleCryptoImpl internal constructor(
             if (list.isEmpty()) respIter.remove()
         }
 
-        // Expire Ack cache
         val ackIter = ackCache.iterator()
         while (ackIter.hasNext()) {
             val (_, list) = ackIter.next()
@@ -451,17 +427,18 @@ class RippleCryptoImpl internal constructor(
             if (list.isEmpty()) ackIter.remove()
         }
 
-        return toResend
+        toResend
     }
 
-    override fun clearSession(peerId: PeerId) {
+    override fun clearSession(peerId: PeerId) = stateLock.withLock {
         activeSessions.remove(peerId)?.destroy()
         pendingInitiators.remove(peerId)?.forEach { it.destroy() }
         pendingResponders.remove(peerId)?.forEach { it.destroy() }
         ackCache.remove(peerId)
+        Unit
     }
 
-    fun destroy() {
+    fun destroy() = stateLock.withLock {
         localKeys.destroy()
         activeSessions.values.forEach { it.destroy() }
         activeSessions.clear()
